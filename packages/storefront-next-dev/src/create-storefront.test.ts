@@ -1,0 +1,586 @@
+/**
+ * Copyright 2026 Salesforce, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'fs-extra';
+import { join } from 'path';
+import { execSync } from 'child_process';
+import prompts from 'prompts';
+import trimExtensions from './extensibility/trim-extensions';
+import { prepareForLocalDev } from './utils/local-dev-setup';
+
+// Mock external modules before importing the SUT
+vi.spyOn(console, 'error').mockImplementation(() => {});
+vi.spyOn(console, 'log').mockImplementation(() => {});
+
+// Mock local-dev-setup module
+vi.mock('./utils/local-dev-setup', () => ({
+    prepareForLocalDev: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('fs-extra', () => ({
+    __esModule: true,
+    default: {
+        existsSync: vi.fn(),
+        rmSync: vi.fn(),
+        readFileSync: vi.fn(),
+        writeFileSync: vi.fn(),
+    },
+}));
+vi.mock('./extensibility/trim-extensions', () => ({
+    __esModule: true,
+    default: vi.fn(),
+}));
+
+// Create a flexible prompts mock that supports both direct mocking and inject-style behavior
+let promptsInjectedValues: any[] = [];
+let promptsCallCount = 0;
+
+vi.mock('prompts', () => {
+    return {
+        default: Object.assign(
+            vi.fn((options: any) => {
+                // If we have injected values, use them in sequence
+                if (promptsInjectedValues.length > 0 && promptsCallCount < promptsInjectedValues.length) {
+                    const value = promptsInjectedValues[promptsCallCount];
+                    promptsCallCount++;
+                    // Return the value with the expected property name
+                    if (options.name) {
+                        return { [options.name]: value };
+                    }
+                    return value;
+                }
+                // Default fallback values
+                return {
+                    storefront: 'sfcc-storefront',
+                    template: 'custom',
+                    githubUrl: 'https://github.com/SalesforceCommerceCloud/storefront-next',
+                    selectedExtensions: ['SFDC_EXT_STORE_LOCATOR'],
+                    PUBLIC__app__commerce__api__clientId: '1234567890',
+                    PUBLIC__app__commerce__api__organizationId: '0987654321',
+                };
+            }),
+            {
+                // Add inject method to simulate prompts.inject() behavior
+                inject: (values: any[]) => {
+                    promptsInjectedValues = values;
+                    promptsCallCount = 0;
+                },
+            }
+        ),
+    };
+});
+
+vi.mock('child_process', () => ({
+    execSync: vi.fn(),
+}));
+
+let createStorefront: (args?: any) => Promise<void>;
+const exitMock = vi.fn();
+// @ts-expect-error Needed for test hack
+process.exit = exitMock;
+
+describe('create-storefront', () => {
+    let originalEnv: NodeJS.ProcessEnv;
+
+    beforeEach(async () => {
+        originalEnv = { ...process.env };
+        vi.clearAllMocks();
+        vi.resetAllMocks();
+        // Reset injected values
+        promptsInjectedValues = [];
+        promptsCallCount = 0;
+        // Dynamically import after mocks are in place
+        ({ createStorefront } = await import('./create-storefront'));
+    });
+
+    afterEach(() => {
+        process.env = originalEnv;
+    });
+
+    it('should abort if git is not installed', async () => {
+        // Arrange
+        vi.mocked(execSync).mockImplementation(() => {
+            throw new Error('command not found: git');
+        });
+
+        try {
+            await createStorefront();
+        } catch (e: any) {
+            // because we mocked process.exit, the code will continue and the error will be caught by the try/catch block
+            expect(e).toBeDefined();
+            expect(e.message).toMatch(/command not found: git/i);
+        }
+
+        expect(exitMock).toHaveBeenCalledWith(1);
+        expect(console.log).toHaveBeenCalledWith(
+            expect.stringContaining(
+                `git isn't installed or found in your PATH. Install git before running this command`
+            )
+        );
+    });
+
+    it('should abort if storefront name is not provided', async () => {
+        // Arrange
+        vi.mocked(prompts as unknown as any).mockImplementation(() => {
+            return { storefront: '' };
+        });
+
+        try {
+            await createStorefront();
+        } catch (e: any) {
+            // because we mocked process.exit, the code will continue and the error will be caught by the try/catch block
+            expect(e).toBeDefined();
+        }
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Storefront name is required'));
+        expect(exitMock).toHaveBeenCalledWith(1);
+    });
+
+    it('should abort if user chooses a custom template but no URL was provided', async () => {
+        // Arrange
+        vi.mocked(prompts as unknown as any).mockImplementation(() => {
+            return { template: 'custom', githubUrl: '' };
+        });
+
+        try {
+            await createStorefront();
+        } catch (e: any) {
+            // because we mocked process.exit, the code will continue and the error will be caught by the try/catch block
+            expect(e).toBeDefined();
+        }
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Github URL is required'));
+        expect(exitMock).toHaveBeenCalledWith(1);
+    });
+
+    it('should clone the template into the storefront directory', async () => {
+        // Arrange
+        vi.mocked(execSync).mockImplementation(() => {
+            return '';
+        });
+        vi.mocked(fs.existsSync).mockReturnValue(true as any);
+        try {
+            await createStorefront();
+        } catch (e: any) {
+            expect(e).toBeDefined();
+        }
+        // First call checks git is installed
+        expect(execSync).toHaveBeenCalledWith('git --version', { stdio: 'ignore' });
+        // Second call clones with --depth 1 for faster shallow clone
+        expect(execSync).toHaveBeenCalledWith(
+            'git clone --depth 1 https://github.com/SalesforceCommerceCloud/storefront-next sfcc-storefront'
+        );
+        expect(fs.rmSync).toHaveBeenCalledWith(join('sfcc-storefront', '.git'), { recursive: true, force: true });
+    });
+
+    it('should configure extensions', async () => {
+        // Arrange
+        vi.mocked(fs.existsSync).mockReturnValue(true as any);
+        vi.mocked(fs.readFileSync).mockReturnValue(
+            JSON.stringify({
+                extensions: {
+                    SFDC_EXT_STORE_LOCATOR: {
+                        name: 'Store Locator',
+                        description: 'Store Locator allows a shopper to find the closest store to them.',
+                    },
+                },
+            })
+        );
+        try {
+            await createStorefront({ verbose: false });
+        } catch (e: any) {
+            expect(e).toBeDefined();
+        }
+        expect(trimExtensions).toHaveBeenCalledWith(
+            'sfcc-storefront',
+            { SFDC_EXT_STORE_LOCATOR: true },
+            {
+                extensions: {
+                    SFDC_EXT_STORE_LOCATOR: {
+                        name: 'Store Locator',
+                        description: 'Store Locator allows a shopper to find the closest store to them.',
+                    },
+                },
+            },
+            false
+        );
+    });
+
+    it('should configure config overrides', async () => {
+        // Arrange
+        vi.mocked(fs.existsSync as any).mockImplementation((path: string) => {
+            if (path.endsWith('config.json')) return false;
+            return true;
+        });
+        vi.mocked(fs.readFileSync).mockImplementation((path: any) => {
+            if (path.endsWith('config-meta.json')) {
+                return JSON.stringify({
+                    configs: [
+                        {
+                            name: 'API Client ID',
+                            key: 'PUBLIC__app__commerce__api__clientId',
+                        },
+                        {
+                            name: 'API Organization ID',
+                            key: 'PUBLIC__app__commerce__api__organizationId',
+                        },
+                    ],
+                });
+            } else if (path.endsWith('.env.default')) {
+                return 'PUBLIC__app__commerce__api__clientId=0000000000';
+            }
+            return '';
+        });
+        await createStorefront();
+        expect(fs.writeFileSync).toHaveBeenCalledWith(
+            join('sfcc-storefront', '.env'),
+            'PUBLIC__app__commerce__api__clientId=1234567890'
+        );
+    });
+
+    describe('extension dependencies (using prompts.inject simulation)', () => {
+        const extensionConfigWithDependencies = {
+            extensions: {
+                SFDC_EXT_STORE_LOCATOR: {
+                    name: 'Store Locator',
+                    description: 'Store Locator allows a shopper to find the closest store to them.',
+                    dependencies: [],
+                },
+                SFDC_EXT_BOPIS: {
+                    name: 'Buy Online Pickup In Store',
+                    description: 'BOPIS allows a shopper to pick up their order at a store.',
+                    dependencies: ['SFDC_EXT_STORE_LOCATOR'],
+                },
+            },
+        };
+
+        it('should auto-add missing dependencies when extension with dependencies is selected', async () => {
+            // Simulate user interaction: inject answers in sequence
+            // 1. storefront name, 2. template selection, 3. github URL, 4. extension selection
+            (prompts as any).inject([
+                'my-storefront', // storefront name
+                'custom', // template selection
+                'https://github.com/SalesforceCommerceCloud/storefront-next', // github URL
+                ['SFDC_EXT_BOPIS'], // Only BOPIS selected (not Store Locator)
+            ]);
+
+            vi.mocked(fs.existsSync).mockReturnValue(true as any);
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(extensionConfigWithDependencies));
+
+            try {
+                await createStorefront({ verbose: false });
+            } catch (e: any) {
+                expect(e).toBeDefined();
+            }
+
+            // trimExtensions should be called with BOTH Store Locator and BOPIS enabled
+            // because Store Locator was auto-added as a dependency
+            expect(trimExtensions).toHaveBeenCalledWith(
+                'my-storefront',
+                { SFDC_EXT_STORE_LOCATOR: true, SFDC_EXT_BOPIS: true },
+                { extensions: extensionConfigWithDependencies.extensions },
+                false
+            );
+        });
+
+        it('should log warning when dependencies are auto-added', async () => {
+            // Simulate user selecting only BOPIS
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'https://github.com/SalesforceCommerceCloud/storefront-next',
+                ['SFDC_EXT_BOPIS'], // Only BOPIS selected
+            ]);
+
+            vi.mocked(fs.existsSync).mockReturnValue(true as any);
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(extensionConfigWithDependencies));
+
+            try {
+                await createStorefront({ verbose: false });
+            } catch {
+                // Expected
+            }
+
+            // Should log a warning about the auto-added dependency
+            expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Store Locator'));
+            expect(console.log).toHaveBeenCalledWith(expect.stringContaining('automatically added'));
+        });
+
+        it('should include all dependencies when extension is selected along with its dependencies', async () => {
+            // Simulate user selecting BOTH BOPIS and Store Locator
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'https://github.com/SalesforceCommerceCloud/storefront-next',
+                ['SFDC_EXT_STORE_LOCATOR', 'SFDC_EXT_BOPIS'], // Both selected
+            ]);
+
+            vi.mocked(fs.existsSync).mockReturnValue(true as any);
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(extensionConfigWithDependencies));
+
+            try {
+                await createStorefront({ verbose: false });
+            } catch {
+                // Expected
+            }
+
+            // trimExtensions should be called with both enabled (no auto-add needed)
+            expect(trimExtensions).toHaveBeenCalledWith(
+                'my-storefront',
+                { SFDC_EXT_STORE_LOCATOR: true, SFDC_EXT_BOPIS: true },
+                { extensions: extensionConfigWithDependencies.extensions },
+                false
+            );
+        });
+
+        it('should abort if circular dependency is detected', async () => {
+            const circularConfig = {
+                extensions: {
+                    SFDC_EXT_A: {
+                        name: 'Extension A',
+                        description: 'Extension A',
+                        dependencies: ['SFDC_EXT_B'],
+                    },
+                    SFDC_EXT_B: {
+                        name: 'Extension B',
+                        description: 'Extension B',
+                        dependencies: ['SFDC_EXT_A'],
+                    },
+                },
+            };
+
+            // Simulate user interaction
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'https://github.com/SalesforceCommerceCloud/storefront-next',
+                ['SFDC_EXT_A'],
+            ]);
+
+            vi.mocked(fs.existsSync).mockReturnValue(true as any);
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(circularConfig));
+
+            try {
+                await createStorefront({ verbose: false });
+            } catch {
+                // Expected
+            }
+
+            expect(exitMock).toHaveBeenCalledWith(1);
+            expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Circular dependency detected'));
+        });
+
+        it('should handle 3-layer transitive dependency chain', async () => {
+            // Test with a 3-layer chain: BOPIS -> Store Locator -> Base Maps
+            const threeLayerConfig = {
+                extensions: {
+                    SFDC_EXT_BASE_MAPS: {
+                        name: 'Base Maps',
+                        description: 'Core mapping functionality',
+                        dependencies: [],
+                    },
+                    SFDC_EXT_STORE_LOCATOR: {
+                        name: 'Store Locator',
+                        description: 'Store Locator allows a shopper to find the closest store to them.',
+                        dependencies: ['SFDC_EXT_BASE_MAPS'],
+                    },
+                    SFDC_EXT_BOPIS: {
+                        name: 'Buy Online Pickup In Store',
+                        description: 'BOPIS allows a shopper to pick up their order at a store.',
+                        dependencies: ['SFDC_EXT_STORE_LOCATOR'],
+                    },
+                },
+            };
+
+            // User only selects BOPIS
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'https://github.com/SalesforceCommerceCloud/storefront-next',
+                ['SFDC_EXT_BOPIS'], // Only BOPIS selected
+            ]);
+
+            vi.mocked(fs.existsSync).mockReturnValue(true as any);
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(threeLayerConfig));
+
+            try {
+                await createStorefront({ verbose: false });
+            } catch {
+                // Expected
+            }
+
+            // All three extensions should be enabled (transitive resolution)
+            expect(trimExtensions).toHaveBeenCalledWith(
+                'my-storefront',
+                {
+                    SFDC_EXT_BASE_MAPS: true,
+                    SFDC_EXT_STORE_LOCATOR: true,
+                    SFDC_EXT_BOPIS: true,
+                },
+                { extensions: threeLayerConfig.extensions },
+                false
+            );
+        });
+    });
+
+    describe('local development setup (file:// templates)', () => {
+        beforeEach(() => {
+            // Clear the localDevSetup mock before each test in this block
+            vi.mocked(prepareForLocalDev).mockClear();
+        });
+
+        it('should call prepareForLocalDev when template starts with file://', async () => {
+            // Simulate user selecting a file:// template
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'file:///Users/dev/monorepo/packages/template', // file:// URL
+                [], // no extensions
+            ]);
+
+            vi.mocked(fs.existsSync).mockImplementation((path: any) => {
+                if (path.endsWith('config.json')) return false;
+                return true;
+            });
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ configs: [] }));
+
+            try {
+                await createStorefront({ verbose: false });
+            } catch {
+                // Expected due to mock limitations
+            }
+
+            // prepareForLocalDev should have been called
+            // sourcePackagesDir is derived as path.dirname of the template path
+            expect(prepareForLocalDev).toHaveBeenCalledWith({
+                projectDirectory: 'my-storefront',
+                sourcePackagesDir: '/Users/dev/monorepo/packages',
+            });
+        });
+
+        it('should call prepareForLocalDev when localPackagesDir option is provided', async () => {
+            // Simulate user selecting a regular GitHub template
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'https://github.com/SalesforceCommerceCloud/storefront-next',
+                [], // no extensions
+            ]);
+
+            vi.mocked(fs.existsSync).mockImplementation((path: any) => {
+                if (path.endsWith('config.json')) return false;
+                return true;
+            });
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ configs: [] }));
+
+            try {
+                await createStorefront({
+                    verbose: false,
+                    localPackagesDir: '/custom/packages/path',
+                });
+            } catch {
+                // Expected due to mock limitations
+            }
+
+            // prepareForLocalDev should have been called with the provided path
+            expect(prepareForLocalDev).toHaveBeenCalledWith({
+                projectDirectory: 'my-storefront',
+                sourcePackagesDir: '/custom/packages/path',
+            });
+        });
+
+        it('should NOT call prepareForLocalDev for regular GitHub templates without localPackagesDir', async () => {
+            // Simulate user selecting a regular GitHub template
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'https://github.com/SalesforceCommerceCloud/storefront-next',
+                [], // no extensions
+            ]);
+
+            vi.mocked(fs.existsSync).mockImplementation((path: any) => {
+                if (path.endsWith('config.json')) return false;
+                return true;
+            });
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ configs: [] }));
+
+            try {
+                await createStorefront({ verbose: false });
+            } catch {
+                // Expected due to mock limitations
+            }
+
+            // prepareForLocalDev should NOT have been called
+            expect(prepareForLocalDev).not.toHaveBeenCalled();
+        });
+
+        it('should derive sourcePackagesDir from file:// template path', async () => {
+            // Simulate user selecting a file:// template from a deep path
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'file:///home/user/workspace/sfcc-odyssey/packages/template-retail-rsc-app',
+                [], // no extensions
+            ]);
+
+            vi.mocked(fs.existsSync).mockImplementation((path: any) => {
+                if (path.endsWith('config.json')) return false;
+                return true;
+            });
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ configs: [] }));
+
+            try {
+                await createStorefront({ verbose: false });
+            } catch {
+                // Expected due to mock limitations
+            }
+
+            // sourcePackagesDir should be the parent directory of the template
+            expect(prepareForLocalDev).toHaveBeenCalledWith({
+                projectDirectory: 'my-storefront',
+                sourcePackagesDir: '/home/user/workspace/sfcc-odyssey/packages',
+            });
+        });
+
+        it('should prefer localPackagesDir over derived path from file:// URL', async () => {
+            // Simulate user selecting a file:// template but also providing localPackagesDir
+            (prompts as any).inject([
+                'my-storefront',
+                'custom',
+                'file:///Users/dev/template-solo-repo',
+                [], // no extensions
+            ]);
+
+            vi.mocked(fs.existsSync).mockImplementation((path: any) => {
+                if (path.endsWith('config.json')) return false;
+                return true;
+            });
+            vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ configs: [] }));
+
+            try {
+                await createStorefront({
+                    verbose: false,
+                    localPackagesDir: '/override/packages/path',
+                });
+            } catch {
+                // Expected due to mock limitations
+            }
+
+            // Should use the provided localPackagesDir, not the derived one
+            expect(prepareForLocalDev).toHaveBeenCalledWith({
+                projectDirectory: 'my-storefront',
+                sourcePackagesDir: '/override/packages/path',
+            });
+        });
+    });
+});
